@@ -1,79 +1,192 @@
 
-name: Build REDLINE AI SCALING
+name: REDLINE AI SCALING - Windows Build
 
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build Windows
+  build-windows:
+    name: Build REDLINE Windows x64
     runs-on: windows-latest
+    timeout-minutes: 90
 
     steps:
-      - name: Download repository
+      # 1. Baixar o repositorio
+      - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Instalar Node.js
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22"
 
+      # 3. Instalar Rust
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Install dependencies
+      # 4. Encontrar o projeto ou extrair ZIP
+      - name: Find and prepare project
         shell: pwsh
         run: |
-          npm install
+          Write-Host "Procurando projeto REDLINE..."
 
-      - name: Locate Tauri configuration
-        id: tauri
-        shell: pwsh
-        run: |
-          $configPath = "src-tauri/tauri.conf.json"
+          $pkg = Get-ChildItem . -Filter package.json -Recurse -File |
+            Where-Object {
+              $_.FullName -notmatch "\\(node_modules|target|_redline_extracted)\\"
+            } |
+            Where-Object {
+              (Test-Path (Join-Path $_.Directory.FullName "src-tauri\Cargo.toml")) -or
+              (Test-Path (Join-Path $_.Directory.FullName "native-desktop\src-tauri\Cargo.toml"))
+            } |
+            Select-Object -First 1
 
-          if (!(Test-Path $configPath)) {
-            $configPath = "native-desktop/src-tauri/tauri.conf.json"
-          }
+          if (!$pkg) {
+            $zip = Get-ChildItem . -Filter *.zip -Recurse -File |
+              Select-Object -First 1
 
-          if (!(Test-Path $configPath)) {
-            $configs = Get-ChildItem . -Filter "tauri.conf.json" -Recurse -File
-            if ($configs.Count -eq 0) {
-              throw "Nenhum tauri.conf.json encontrado."
+            if (!$zip) {
+              throw "Nenhum projeto ou ZIP encontrado."
             }
-            $configPath = $configs[0].FullName
+
+            Write-Host "Extraindo: $($zip.FullName)"
+
+            Expand-Archive -Path $zip.FullName `
+              -DestinationPath "$PWD\_redline_extracted" -Force
+
+            $pkg = Get-ChildItem "$PWD\_redline_extracted" `
+              -Filter package.json -Recurse -File |
+              Where-Object {
+                $_.FullName -notmatch "\\node_modules\\"
+              } |
+              Where-Object {
+                (Test-Path (Join-Path $_.Directory.FullName "src-tauri\Cargo.toml")) -or
+                (Test-Path (Join-Path $_.Directory.FullName "native-desktop\src-tauri\Cargo.toml"))
+              } |
+              Select-Object -First 1
           }
 
-          $configPath = (Resolve-Path $configPath).Path
-          $configDir = Split-Path $configPath -Parent
-          $projectDir = Split-Path $configDir -Parent
-
-          if (!(Test-Path (Join-Path $configDir "Cargo.toml"))) {
-            throw "Cargo.toml não encontrado junto da configuração Tauri."
+          if (!$pkg) {
+            throw "Não foi possível localizar o projeto Tauri."
           }
 
-          "CONFIG_PATH=$configPath" >> $env:GITHUB_ENV
-          "TAURI_DIR=$configDir" >> $env:GITHUB_ENV
+          $projectDir = $pkg.Directory.FullName
+          $tauriDir = Join-Path $projectDir "src-tauri"
+
+          if (!(Test-Path (Join-Path $tauriDir "Cargo.toml"))) {
+            $nested = Join-Path $projectDir "native-desktop\src-tauri"
+
+            if (Test-Path (Join-Path $nested "Cargo.toml")) {
+              Copy-Item $nested $tauriDir -Recurse -Force
+              Write-Host "Estrutura Tauri preparada em src-tauri."
+            }
+          }
+
+          if (!(Test-Path (Join-Path $tauriDir "Cargo.toml"))) {
+            throw "Cargo.toml não encontrado."
+          }
+
+          if (!(Test-Path (Join-Path $tauriDir "tauri.conf.json"))) {
+            throw "tauri.conf.json não encontrado."
+          }
+
           "PROJECT_DIR=$projectDir" >> $env:GITHUB_ENV
+          "TAURI_DIR=$tauriDir" >> $env:GITHUB_ENV
 
-          Write-Host "Configuração encontrada: $configPath"
-          Write-Host "Projeto Tauri: $configDir"
+          Write-Host "Projeto: $projectDir"
+          Write-Host "Tauri: $tauriDir"
 
-      - name: Fix Tauri bundle category
+      # 5. Instalar ferramentas do Windows
+      - name: Install Windows build tools
         shell: pwsh
         run: |
-          $config = Get-Content $env:CONFIG_PATH -Raw | ConvertFrom-Json
+          choco install wixtoolset --yes --no-progress
+          choco install nsis --yes --no-progress
+
+          Write-Host "Verificando ferramentas..."
+
+          $candle = Get-Command candle.exe -ErrorAction SilentlyContinue
+          $makensis = Get-Command makensis.exe -ErrorAction SilentlyContinue
+
+          if (!$candle) {
+            $candlePath = Get-ChildItem "C:\Program Files (x86)\WiX Toolset*" `
+              -Filter candle.exe -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+
+            if ($candlePath) {
+              $env:PATH += ";$($candlePath.Directory.FullName)"
+              $env:PATH | Out-File $env:GITHUB_PATH -Append
+            }
+          }
+
+          if (!$makensis) {
+            $nsisPath = Get-ChildItem "C:\Program Files (x86)\NSIS" `
+              -Filter makensis.exe -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+
+            if ($nsisPath) {
+              $nsisPath.Directory.FullName | Out-File $env:GITHUB_PATH -Append
+            }
+          }
+
+      # 6. Instalar dependências do frontend
+      - name: Install frontend dependencies
+        shell: pwsh
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          Write-Host "Instalando dependências..."
+
+          if (!(Test-Path "package.json")) {
+            throw "package.json não encontrado."
+          }
+
+          if (Test-Path "package-lock.json") {
+            npm ci --legacy-peer-deps
+
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "npm ci falhou. Tentando npm install..."
+              npm install --legacy-peer-deps
+            }
+          } else {
+            npm install --legacy-peer-deps
+          }
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao instalar dependências do frontend."
+          }
+
+      # 7. Garantir CLI Tauri
+      - name: Install Tauri CLI
+        shell: pwsh
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          npx --yes @tauri-apps/cli@2 --version
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Não foi possível preparar o Tauri CLI."
+          }
+
+      # 8. Corrigir categoria inválida
+      - name: Validate Tauri configuration
+        shell: pwsh
+        run: |
+          $configPath = Join-Path $env:TAURI_DIR "tauri.conf.json"
+
+          $config = Get-Content $configPath -Raw |
+            ConvertFrom-Json
 
           if (!$config.bundle) {
-            throw "Seção bundle não encontrada."
+            throw "Configuração bundle não encontrada."
           }
 
           $config.bundle | Add-Member `
@@ -83,50 +196,82 @@ jobs:
             -Force
 
           $config | ConvertTo-Json -Depth 100 |
-            Set-Content $env:CONFIG_PATH -Encoding utf8
+            Set-Content $configPath -Encoding utf8
 
-          Write-Host "Categoria configurada: Game"
+          Write-Host "Configuração Tauri validada."
+          Get-Content $configPath
 
-      - name: Install frontend dependencies
+      # 9. Verificar frontend
+      - name: Build frontend
         shell: pwsh
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          npm install
-
-      - name: Build Windows EXE and installers
-        shell: pwsh
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          npx tauri build --config "$env:CONFIG_PATH" --bundles nsis,msi
+          npm run build
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Falha ao compilar o REDLINE."
+            throw "A compilação do frontend falhou."
           }
 
-      - name: Collect generated files
+      # 10. Compilar EXE e instaladores
+      - name: Build Tauri Windows
+        shell: pwsh
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          Write-Host "Iniciando compilação REDLINE..."
+
+          npx --yes @tauri-apps/cli@2 build --bundles nsis,msi
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "A compilação Tauri falhou."
+          }
+
+      # 11. Encontrar todos os executáveis
+      - name: Collect Windows executables
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "release" | Out-Null
+          $release = Join-Path $env:TAURI_DIR "target\release"
+          $output = Join-Path $PWD "REDLINE-WINDOWS"
 
-          $target = Join-Path $env:TAURI_DIR "target/release"
-          $bundle = Join-Path $target "bundle"
+          New-Item -ItemType Directory -Force $output | Out-Null
 
-          if (Test-Path (Join-Path $target "redline-ai-scaling.exe")) {
-            Copy-Item (Join-Path $target "redline-ai-scaling.exe") "release/"
+          if (!(Test-Path $release)) {
+            throw "Pasta target/release não encontrada."
           }
 
-          if (Test-Path $bundle) {
-            Get-ChildItem $bundle -Recurse -Include *.exe,*.msi |
-              Copy-Item -Destination "release/"
+          $files = Get-ChildItem $release -Recurse -File |
+            Where-Object {
+              $_.Extension -in @(".exe", ".msi")
+            } |
+            Where-Object {
+              $_.FullName -match "\\bundle\\(nsis|msi)\\" -or
+              $_.DirectoryName -eq $release
+            }
+
+          foreach ($file in $files) {
+            Copy-Item $file.FullName $output -Force
+            Write-Host "Encontrado: $($file.Name)"
           }
 
-          if (!(Get-ChildItem "release" -File)) {
-            throw "Nenhum instalador ou executável foi encontrado."
+          if (!(Get-ChildItem $output -File)) {
+            throw "Nenhum EXE ou MSI foi encontrado."
           }
 
-      - name: Upload REDLINE artifacts
+          Write-Host "Arquivos finais:"
+          Get-ChildItem $output
+
+      # 12. Publicar arquivos para download
+      - name: Upload Windows build
         uses: actions/upload-artifact@v4
         with:
-          name: REDLINE-AI-SCALING-WINDOWS
-          path: release/*
+          name: REDLINE-AI-SCALING-WINDOWS-x64
+          path: REDLINE-WINDOWS/*
           if-no-files-found: error
+          retention-days: 30
+
+      # 13. Criar release automaticamente nas tags
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: REDLINE-WINDOWS/*
