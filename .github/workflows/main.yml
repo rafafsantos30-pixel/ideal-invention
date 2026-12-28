@@ -1,29 +1,79 @@
 
+name: Build REDLINE AI SCALING
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Windows
+    runs-on: windows-latest
+
+    steps:
+      - name: Download repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          npm install
+
+      - name: Locate Tauri configuration
+        id: tauri
+        shell: pwsh
+        run: |
+          $configPath = "src-tauri/tauri.conf.json"
+
+          if (!(Test-Path $configPath)) {
+            $configPath = "native-desktop/src-tauri/tauri.conf.json"
+          }
+
+          if (!(Test-Path $configPath)) {
+            $configs = Get-ChildItem . -Filter "tauri.conf.json" -Recurse -File
+            if ($configs.Count -eq 0) {
+              throw "Nenhum tauri.conf.json encontrado."
+            }
+            $configPath = $configs[0].FullName
+          }
+
+          $configPath = (Resolve-Path $configPath).Path
+          $configDir = Split-Path $configPath -Parent
+          $projectDir = Split-Path $configDir -Parent
+
+          if (!(Test-Path (Join-Path $configDir "Cargo.toml"))) {
+            throw "Cargo.toml não encontrado junto da configuração Tauri."
+          }
+
+          "CONFIG_PATH=$configPath" >> $env:GITHUB_ENV
+          "TAURI_DIR=$configDir" >> $env:GITHUB_ENV
+          "PROJECT_DIR=$projectDir" >> $env:GITHUB_ENV
+
+          Write-Host "Configuração encontrada: $configPath"
+          Write-Host "Projeto Tauri: $configDir"
+
       - name: Fix Tauri bundle category
         shell: pwsh
-        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          $configs = Get-ChildItem . -Filter "tauri.conf.json" -Recurse -File
-
-          if (!$configs) {
-            throw "tauri.conf.json nao encontrado."
-          }
-
-          $configFile = $configs |
-            Where-Object {
-              Test-Path (Join-Path $_.Directory.FullName "Cargo.toml")
-            } |
-            Select-Object -First 1
-
-          if (!$configFile) {
-            throw "Configuracao Tauri com Cargo.toml nao encontrada."
-          }
-
-          $config = Get-Content $configFile.FullName -Raw |
-            ConvertFrom-Json
+          $config = Get-Content $env:CONFIG_PATH -Raw | ConvertFrom-Json
 
           if (!$config.bundle) {
-            throw "Secao bundle nao encontrada."
+            throw "Seção bundle não encontrada."
           }
 
           $config.bundle | Add-Member `
@@ -33,7 +83,50 @@
             -Force
 
           $config | ConvertTo-Json -Depth 100 |
-            Set-Content $configFile.FullName -Encoding utf8
+            Set-Content $env:CONFIG_PATH -Encoding utf8
 
-          Write-Host "Categoria corrigida: Game"
-          Write-Host "Configuracao: $($configFile.FullName)"
+          Write-Host "Categoria configurada: Game"
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          npm install
+
+      - name: Build Windows EXE and installers
+        shell: pwsh
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          npx tauri build --config "$env:CONFIG_PATH" --bundles nsis,msi
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao compilar o REDLINE."
+          }
+
+      - name: Collect generated files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "release" | Out-Null
+
+          $target = Join-Path $env:TAURI_DIR "target/release"
+          $bundle = Join-Path $target "bundle"
+
+          if (Test-Path (Join-Path $target "redline-ai-scaling.exe")) {
+            Copy-Item (Join-Path $target "redline-ai-scaling.exe") "release/"
+          }
+
+          if (Test-Path $bundle) {
+            Get-ChildItem $bundle -Recurse -Include *.exe,*.msi |
+              Copy-Item -Destination "release/"
+          }
+
+          if (!(Get-ChildItem "release" -File)) {
+            throw "Nenhum instalador ou executável foi encontrado."
+          }
+
+      - name: Upload REDLINE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-AI-SCALING-WINDOWS
+          path: release/*
+          if-no-files-found: error
